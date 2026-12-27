@@ -28,10 +28,14 @@
   $('zoomIn').onclick=()=>setZoom((Math.floor(zoom/25)+1)*25);
   $('zoomOut').onclick=()=>setZoom((Math.ceil(zoom/25)-1)*25);
   $('zoomReset').onclick=()=>{setZoom(100); stage.scrollLeft=0; stage.scrollTop=0;};
-  $('pan').onclick=()=>{
-    panMode=!panMode;
+  function setPanMode(value) {
+    panMode=value;
     $('pan').setAttribute('aria-pressed',String(panMode));
     paint.classList.toggle('panning',panMode);
+    paint.style.cursor=panMode?'grab':tool==='eraser'?'cell':'crosshair';
+  }
+  $('pan').onclick=()=>{
+    setPanMode(!panMode);
     toast(panMode?'Перетаскивайте изображение':'Режим рисования');
   };
   stage.addEventListener('wheel',e=>{
@@ -375,14 +379,50 @@
     const a=document.createElement('a'); a.download='colorroom.png'; a.href=c.toDataURL('image/png'); a.click();
   };
   function setTool(t) {
+    if (panMode) setPanMode(false);
     tool=t; ['brush','eraser'].forEach(id=>{
       $(id).classList.toggle('active',id===t); $(id).setAttribute('aria-pressed',String(id===t));
     });
+    $('mobileBrush').setAttribute('aria-pressed',String(t==='brush'));
+    $('mobileEraser').setAttribute('aria-pressed',String(t==='eraser'));
     paint.style.cursor=t==='eraser'?'cell':'crosshair';
   }
   $('brush').onclick=()=>setTool('brush'); $('eraser').onclick=()=>setTool('eraser');
   $('size').oninput=()=>$('sizeValue').textContent=$('size').value+' px';
   $('opacity').oninput=()=>$('opacityValue').textContent=$('opacity').value+'%';
+  let panelOpener=null;
+  function openPanel(section, opener) {
+    panelOpener=opener;
+    document.body.classList.add('panel-open');
+    $('panelBackdrop').hidden=false;
+    $('sidebar').setAttribute('role','dialog');
+    $('sidebar').setAttribute('aria-modal','true');
+    $('mobilePalette').setAttribute('aria-expanded',String(opener===$('mobilePalette')));
+    $('mobileSettings').setAttribute('aria-expanded',String(opener===$('mobileSettings')));
+    const side=$('sidebar'), target=$(section);
+    side.scrollTop+=target.getBoundingClientRect().top-side.getBoundingClientRect().top-64;
+    $('closePanel').focus({preventScroll:true});
+  }
+  function closePanel() {
+    if (!panelOpener) return;
+    document.body.classList.remove('panel-open');
+    $('panelBackdrop').hidden=true;
+    $('sidebar').removeAttribute('role'); $('sidebar').removeAttribute('aria-modal');
+    $('mobilePalette').setAttribute('aria-expanded','false');
+    $('mobileSettings').setAttribute('aria-expanded','false');
+    panelOpener.focus({preventScroll:true}); panelOpener=null;
+  }
+  $('mobileBrush').onclick=()=>setTool('brush');
+  $('mobileEraser').onclick=()=>setTool('eraser');
+  $('mobilePalette').onclick=()=>openPanel('paletteSection',$('mobilePalette'));
+  $('mobileSettings').onclick=()=>openPanel('toolSection',$('mobileSettings'));
+  $('mobileUpload').onclick=()=>$('file').click();
+  $('closePanel').onclick=closePanel; $('panelBackdrop').onclick=closePanel;
+  document.addEventListener('keydown',e=>{if (e.key==='Escape') closePanel();});
+  if (typeof matchMedia==='function') {
+    const mobile=matchMedia('(max-width:700px), (max-width:950px) and (pointer:coarse)');
+    mobile.addEventListener('change',e=>{if (!e.matches) closePanel();});
+  }
   const wheel=$('wheel'), wc=wheel.getContext('2d'), radius=108, mid=112;
   function hsvRgb(h,s,v) {
     const c=v*s, x=c*(1-Math.abs((h/60)%2-1)), m=v-c;
@@ -417,6 +457,7 @@
   function setColor(hex) {
     if (!/^#[0-9a-f]{6}$/i.test(hex)) return;
     color=hex.toLowerCase(); $('nativeColor').value=color; $('hex').value=color.toUpperCase();
+    $('mobileColorPreview').style.backgroundColor=color;
     const [h,s,v]=rgbHsv(color), angle=h*Math.PI/180;
     $('wheelCursor').style.left=((mid+Math.cos(angle)*s*radius)/224*100)+'%';
     $('wheelCursor').style.top=((mid+Math.sin(angle)*s*radius)/224*100)+'%';
