@@ -3,12 +3,13 @@
   const $ = id => document.getElementById(id);
   const base = $('base'), paint = $('paint');
   const bctx = base.getContext('2d'), ctx = paint.getContext('2d');
-  let state = { image: demoImage, strokes: [] }, ready = false, drawing = null;
+  let state = { image: demoImage, imageId:'initial', strokes: [] }, ready = false, drawing = null;
   let color = '#7765e8', tool = 'brush', peer = null, host = false, upstream = null;
   let connections = new Map(), previews = new Map(), pending = new Map();
   const channels = new WeakMap();
   let syncTimer;
   let reconnectTimer, connectTimer, heartbeatTimer, retryDelay=1000, lastReply=0, closing=false;
+  let pendingUpload=null, uploadRetry;
   let relay=null;
   try {relay=JSON.parse(sessionStorage.getItem('colorroom-relay') || 'null');} catch (_) {}
   function peerOptions() {
@@ -58,16 +59,37 @@
     if (host) {toast('Не удалось передать холст участнику'); return;}
     ready=false; status('Нужна синхронизация','error');
     notice('Не удалось получить или передать фото. Повторите синхронизацию.',true);
+    if (pendingUpload) {
+      pendingUpload.sent=false;
+      clearTimeout(uploadRetry);
+      uploadRetry=setTimeout(()=>{if (pendingUpload) requestSnapshot();},2500);
+    }
   }
   function waitForSnapshot(message='Передаём общий холст…', timeout=30000) {
     ready=false; drawing=null;
     status('Синхронизация…'); notice(message);
     clearTimeout(syncTimer); syncTimer=setTimeout(syncFailed,timeout);
   }
-  $('resync').onclick=()=>{
+  function requestSnapshot() {
+    if (pendingUpload) pendingUpload.sent=false;
     if (!upstream?.open) {scheduleReconnect(true); return;}
     waitForSnapshot(); send(upstream,{type:'sync'});
-  };
+  }
+  $('resync').onclick=requestSnapshot;
+  function flushUpload() {
+    if (!pendingUpload || pendingUpload.sent || !ready || !upstream?.open) return;
+    pendingUpload.sent=true;
+    waitForSnapshot('Передаём выбранное фото создателю комнаты…',90000);
+    send(upstream,{type:'image',image:pendingUpload.image,imageId:pendingUpload.id});
+  }
+  function queueUpload(src) {
+    pendingUpload={id:uid(),image:src,sent:false};
+    clearTimeout(uploadRetry);
+    if (ready && upstream?.open) {flushUpload(); return;}
+    notice('Фото выбрано. Отправим его после подключения…',true);
+    if (upstream?.open) requestSnapshot();
+    else scheduleReconnect(true);
+  }
   let frame = 0, lastPreview = 0, toastTimer, roomId = '', imageVersion = 0;
   let zoom = 100, panMode = false, panDrag = null;
   const stage = $('stage'), art = $('art');
@@ -243,12 +265,12 @@
     return typeof src==='string' && src.length<16000000 &&
       /^data:image\/(webp|png|jpeg|svg\+xml)[;,]/i.test(src);
   }
-  async function replaceImage(src) {
+  async function replaceImage(src, imageId=uid()) {
     if (!validImage(src)) {toast('Фото слишком большое или не поддерживается'); return;}
     ready=false; notice('Обновляем холст…');
     try {await displayImage(src);}
     catch (error) {ready=true; notice(); throw error;}
-    state = {image:src, strokes:[]}; previews.clear(); pending.clear(); drawing=null; schedule();
+    state = {image:src, imageId, strokes:[]}; previews.clear(); pending.clear(); drawing=null; schedule();
     notice(); broadcast({type:'snapshot', state}); toast('Холст обновлён');
   }
   async function receive(msg, sender) {
@@ -261,15 +283,23 @@
       if (msg.type==='cancel') {previews.delete(sender); broadcast({type:'cancel',owner:sender},sender); schedule();}
       if (msg.type==='undo') undo(sender);
       if (msg.type==='sync') send(connections.get(sender),{type:'snapshot',state});
-      if (msg.type==='image' && validImage(msg.image)) await replaceImage(msg.image);
+      if (msg.type==='image' && validImage(msg.image)) {
+        if (typeof msg.imageId==='string' && state.imageId===msg.imageId)
+          send(connections.get(sender),{type:'snapshot',state});
+        else await replaceImage(msg.image,typeof msg.imageId==='string'?msg.imageId:uid());
+      }
       return;
     }
     if (msg.type==='snapshot' && validImage(msg.state?.image) && Array.isArray(msg.state.strokes)) {
       ready=false;
       await displayImage(msg.state.image);
-      state = {image:msg.state.image, strokes:msg.state.strokes.filter(validStroke)};
+      state = {image:msg.state.image, imageId:msg.state.imageId, strokes:msg.state.strokes.filter(validStroke)};
       pending.clear(); previews.clear(); drawing=null; ready=true;
       clearTimeout(syncTimer); notice(); schedule(); status('В комнате','online');
+      if (pendingUpload && state.imageId===pendingUpload.id) {
+        pendingUpload=null; clearTimeout(uploadRetry); toast('Фото на общем холсте');
+      }
+      flushUpload();
     }
     if (msg.type==='commit' && validStroke(msg.stroke)) {
       pending.delete(msg.stroke.id);
@@ -337,7 +367,8 @@
     clearTimeout(reconnectTimer);
     if (!host) {
       ready=false; status('Переподключение…','error');
-      notice('Связь прервалась. Пытаемся подключиться к комнате…',true);
+      if (pendingUpload) pendingUpload.sent=false;
+      notice(pendingUpload?'Фото ждёт подключения. Пытаемся снова…':'Связь прервалась. Пытаемся подключиться к комнате…',true);
     } else status('Восстанавливаем связь…','error');
     const delay=immediate?0:retryDelay;
     if (!immediate) retryDelay=Math.min(retryDelay*2,15000);
@@ -581,7 +612,10 @@
   });
   $('file').onchange = async e => {
     const f=e.target.files[0]; e.target.value=''; if (!f) return;
-    if (!/^image\/(png|jpeg|webp|gif)$/.test(f.type)) {toast('Выберите PNG, JPG, WEBP или GIF'); return;}
+    if (!/^image\/(png|jpeg|webp|gif|avif|heic|heif)$/i.test(f.type) &&
+      !( !f.type && /\.(png|jpe?g|webp|gif|avif|heic|heif)$/i.test(f.name || ''))) {
+      toast('Выберите фотографию в формате JPG, PNG или WEBP'); return;
+    }
     if (f.size>30000000) {toast('Размер файла должен быть до 30 МБ'); return;}
     try {
       const url=URL.createObjectURL(f); let img;
@@ -592,14 +626,12 @@
       c.getContext('2d').drawImage(img,0,0,c.width,c.height);
       const src=c.toDataURL('image/webp',.9);
       if (host) await replaceImage(src);
-      else if (upstream?.open) {
+      else if (roomId) {
         if (!validImage(src)) {toast('Фото слишком большое или не поддерживается'); return;}
-        waitForSnapshot('Передаём фото создателю комнаты…',90000);
-        send(upstream,{type:'image',image:src});
+        queueUpload(src);
       }
-      else if (!upstream && !roomId) await replaceImage(src);
-      else toast('Нет соединения с комнатой');
-    } catch (_) {toast('Не удалось открыть изображение');}
+      else await replaceImage(src);
+    } catch (_) {toast('Не удалось открыть фото. Попробуйте JPG или PNG.');}
   };
   $('save').onclick = () => {
     if (!ready) return;

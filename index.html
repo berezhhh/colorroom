@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#171a29">
   <title>Colorroom — рисуем вместе</title>
-  <link rel="stylesheet" href="styles.css?v=5">
+  <link rel="stylesheet" href="styles.css?v=6">
   <script defer src="demo.js"></script>
-  <script defer src="app.js?v=5"></script>
+  <script defer src="app.js?v=6"></script>
 </head>
 <body>
   <header class="topbar">
@@ -19,7 +19,7 @@
       <div class="drawer-head"><strong>Инструменты</strong><button id="closePanel" aria-label="Закрыть панель">×</button></div>
       <section><div class="eyebrow">01 / ИЗОБРАЖЕНИЕ</div><h2>Холст</h2>
         <label class="upload" for="file"><span class="upload-icon">↑</span><span><b>Загрузить картинку</b><small>PNG, JPG, WEBP</small></span></label>
-        <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        <input id="file" type="file" accept="image/*" hidden>
       </section>
       <section id="toolSection"><div class="eyebrow">02 / ИНСТРУМЕНТЫ</div><h2>Кисть</h2>
         <div class="tools"><button id="brush" class="tool active" aria-pressed="true"><span>✎</span> Кисть</button><button id="eraser" class="tool" aria-pressed="false"><span>▱</span> Ластик</button></div>
