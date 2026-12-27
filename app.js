@@ -7,6 +7,40 @@
   let color = '#7765e8', tool = 'brush', peer = null, host = false, upstream = null;
   let connections = new Map(), previews = new Map(), pending = new Map();
   let frame = 0, lastPreview = 0, toastTimer, roomId = '', imageVersion = 0;
+  let zoom = 100, panMode = false, panDrag = null;
+  const stage = $('stage'), art = $('art');
+  function setZoom(value, anchor) {
+    const next = Math.max(25, Math.min(400, value));
+    const viewport = stage.getBoundingClientRect(), before = art.getBoundingClientRect();
+    const x = anchor?.x ?? viewport.left + viewport.width/2;
+    const y = anchor?.y ?? viewport.top + viewport.height/2;
+    const rx = before.width ? (x-before.left)/before.width : .5;
+    const ry = before.height ? (y-before.top)/before.height : .5;
+    zoom = next;
+    art.style.width = zoom+'%';
+    const after = art.getBoundingClientRect();
+    stage.scrollLeft += after.left + rx*after.width - x;
+    stage.scrollTop += after.top + ry*after.height - y;
+    $('zoomValue').textContent = Math.round(zoom)+'%';
+    $('zoomOut').disabled = zoom<=25;
+    $('zoomIn').disabled = zoom>=400;
+  }
+  $('zoomIn').onclick=()=>setZoom((Math.floor(zoom/25)+1)*25);
+  $('zoomOut').onclick=()=>setZoom((Math.ceil(zoom/25)-1)*25);
+  $('zoomReset').onclick=()=>{setZoom(100); stage.scrollLeft=0; stage.scrollTop=0;};
+  $('pan').onclick=()=>{
+    panMode=!panMode;
+    $('pan').setAttribute('aria-pressed',String(panMode));
+    paint.classList.toggle('panning',panMode);
+    toast(panMode?'Перетаскивайте изображение':'Режим рисования');
+  };
+  stage.addEventListener('wheel',e=>{
+    if (e.shiftKey && !e.ctrlKey) return;
+    if ((zoom<=25 && e.deltaY>0) || (zoom>=400 && e.deltaY<0)) return;
+    e.preventDefault();
+    const delta = Math.max(-120,Math.min(120,e.deltaY));
+    setZoom(zoom*Math.exp(-delta*.0025),{x:e.clientX,y:e.clientY});
+  },{passive:false});
   let peerLibrary;
   function loadPeer() {
     if (typeof Peer !== 'undefined') return Promise.resolve();
@@ -70,6 +104,7 @@
     bctx.drawImage(img,0,0);
     $('dimensions').textContent = base.width + ' × ' + base.height + ' px';
     ready = true; schedule();
+    if (zoom !== 100) $('zoomReset').onclick();
   }
   function validStroke(s) {
     return s && typeof s.id === 'string' && ['brush','eraser'].includes(s.tool) &&
@@ -225,13 +260,63 @@
     const r=paint.getBoundingClientRect();
     return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))];
   }
+  // Two fingers zoom and move the view without adding a stroke.
+  const touches = new Map();
+  let pinching = false, pinch = null;
+  function pinchInfo() {
+    const [a,b]=[...touches.values()];
+    if (!a || !b) return null;
+    return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.hypot(a.x-b.x,a.y-b.y)};
+  }
+  paint.addEventListener('pointerdown',e=>{
+    if (e.pointerType!=='touch') return;
+    touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    if (touches.size>=2) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      paint.setPointerCapture(e.pointerId);
+      if (drawing) finish({pointerId:drawing.pointer},true);
+      panDrag=null; paint.classList.remove('dragging');
+      pinching=true; pinch=pinchInfo();
+    }
+  },true);
+  paint.addEventListener('pointermove',e=>{
+    if (!touches.has(e.pointerId)) return;
+    touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    if (!pinching) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const next=pinchInfo();
+    if (next && pinch && pinch.d>0) {
+      setZoom(zoom*next.d/pinch.d,{x:pinch.x,y:pinch.y});
+      stage.scrollLeft+=pinch.x-next.x; stage.scrollTop+=pinch.y-next.y;
+    }
+    pinch=next;
+  },true);
+  function endTouch(e) {
+    if (!touches.delete(e.pointerId)) return;
+    if (pinching) {
+      e.stopImmediatePropagation();
+      if (!touches.size) {pinching=false; pinch=null;}
+      else pinch=pinchInfo();
+    }
+  }
+  ['pointerup','pointercancel','lostpointercapture'].forEach(n=>paint.addEventListener(n,endTouch,true));
   paint.addEventListener('pointerdown', e => {
+    if (panMode || e.button===1) {
+      if (panDrag) return;
+      e.preventDefault(); paint.setPointerCapture(e.pointerId);
+      panDrag={id:e.pointerId,x:e.clientX,y:e.clientY,left:stage.scrollLeft,top:stage.scrollTop};
+      paint.classList.add('dragging'); return;
+    }
     if (!ready || drawing || (e.pointerType==='mouse' && e.button!==0)) return;
     e.preventDefault(); paint.setPointerCapture(e.pointerId);
     drawing={id:uid(),tool,color,size:+$('size').value,opacity:+$('opacity').value,points:[point(e)]};
     drawing.pointer=e.pointerId; lastPreview=0; schedule();
   });
   paint.addEventListener('pointermove', e => {
+    if (panDrag?.id===e.pointerId) {
+      stage.scrollLeft=panDrag.left+panDrag.x-e.clientX;
+      stage.scrollTop=panDrag.top+panDrag.y-e.clientY; return;
+    }
     if (!drawing || drawing.pointer!==e.pointerId) return;
     const p=point(e), prev=drawing.points.at(-1);
     if (Math.hypot((p[0]-prev[0])*paint.width,(p[1]-prev[1])*paint.height)<1) return;
@@ -249,9 +334,13 @@
     else if (!roomId && !upstream) {state.strokes.push({...s,owner:'local'});}
     schedule();
   }
-  paint.addEventListener('pointerup',e=>finish(e));
-  paint.addEventListener('pointercancel',e=>finish(e,true));
-  paint.addEventListener('lostpointercapture',e=>finish(e,true));
+  function endPointer(e,cancel) {
+    if (panDrag?.id===e.pointerId) {panDrag=null; paint.classList.remove('dragging'); return;}
+    finish(e,cancel);
+  }
+  paint.addEventListener('pointerup',e=>endPointer(e,false));
+  paint.addEventListener('pointercancel',e=>endPointer(e,true));
+  paint.addEventListener('lostpointercapture',e=>endPointer(e,true));
   function doUndo() {
     if (host) undo('host');
     else if (upstream?.open) send(upstream,{type:'undo'});

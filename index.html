@@ -34,6 +34,15 @@
     </aside>
     <div class="workspace">
       <div class="workspace-head"><div><div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО</div><h1>Общий холст</h1></div><div class="actions"><button id="undo" title="Отменить последний свой штрих">↶ <span>Отмена</span></button><button id="save" class="save">↓ <span>Сохранить</span></button></div></div>
+      <div class="view-tools" aria-label="Масштаб холста">
+        <div class="zoom-buttons">
+          <button id="zoomOut" aria-label="Отдалить" title="Отдалить">−</button>
+          <button id="zoomReset" title="Вернуть масштаб 100%"><span id="zoomValue">100%</span></button>
+          <button id="zoomIn" aria-label="Приблизить" title="Приблизить">+</button>
+        </div>
+        <button id="pan" aria-pressed="false" title="Перемещать увеличенное изображение">✥ <span>Перемещение</span></button>
+        <span class="zoom-help">Колёсико — масштаб</span>
+      </div>
       <div class="stage" id="stage"><div class="art" id="art"><canvas id="base"></canvas><canvas id="paint" aria-label="Холст для рисования"></canvas></div></div>
       <div class="foot"><span><i class="dot"></i> <span id="hint">Рисуйте мышью или пальцем</span></span><span id="dimensions"></span></div>
       <div class="note"><span class="note-icon">✦</span><div><b>Рисуйте вместе</b><p>Создайте приглашение и отправьте ссылку друзьям. Штрихи появятся у всех участников комнаты.</p></div></div>
