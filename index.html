@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#171a29">
+  <title>Colorroom — рисуем вместе</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="demo.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brandmark" aria-hidden="true">◈</span><div><strong>Colorroom</strong><small>Студия раскрашивания</small></div></div>
+    <div class="top-actions"><span class="status" id="status"><i></i><span>Локальный режим</span></span><button class="invite" id="invite">↗ &nbsp;Пригласить</button></div>
+  </header>
+  <main class="layout">
+    <aside class="sidebar">
+      <section><div class="eyebrow">01 / ИЗОБРАЖЕНИЕ</div><h2>Холст</h2>
+        <label class="upload" for="file"><span class="upload-icon">↑</span><span><b>Загрузить картинку</b><small>PNG, JPG, WEBP</small></span></label>
+        <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      </section>
+      <section><div class="eyebrow">02 / ИНСТРУМЕНТЫ</div><h2>Кисть</h2>
+        <div class="tools"><button id="brush" class="tool active" aria-pressed="true"><span>✎</span> Кисть</button><button id="eraser" class="tool" aria-pressed="false"><span>▱</span> Ластик</button></div>
+        <div class="row"><label for="size">Размер</label><output id="sizeValue">18 px</output></div><input id="size" type="range" min="2" max="100" value="18">
+        <div class="row"><label for="opacity">Непрозрачность</label><output id="opacityValue">100%</output></div><input id="opacity" type="range" min="10" max="100" value="100">
+      </section>
+      <section><div class="eyebrow">03 / ЦВЕТ</div><h2>Палитра</h2>
+        <div class="wheel-wrap"><canvas id="wheel" width="224" height="224" aria-label="Цветовой круг"></canvas><span id="wheelCursor"></span></div>
+        <div class="color-line"><input id="nativeColor" type="color" value="#7765e8" aria-label="Выбрать цвет"><input id="hex" value="#7765E8" maxlength="7" aria-label="HEX цвет"></div>
+        <div class="subhead">Популярные цвета</div><div class="swatches" id="swatches"></div>
+        <div class="subhead">Оттенки</div><div class="shades" id="shades"></div>
+      </section>
+    </aside>
+    <div class="workspace">
+      <div class="workspace-head"><div><div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО</div><h1>Общий холст</h1></div><div class="actions"><button id="undo" title="Отменить последний свой штрих">↶ <span>Отмена</span></button><button id="save" class="save">↓ <span>Сохранить</span></button></div></div>
+      <div class="stage" id="stage"><div class="art" id="art"><canvas id="base"></canvas><canvas id="paint" aria-label="Холст для рисования"></canvas></div></div>
+      <div class="foot"><span><i class="dot"></i> <span id="hint">Рисуйте мышью или пальцем</span></span><span id="dimensions"></span></div>
+      <div class="note"><span class="note-icon">✦</span><div><b>Рисуйте вместе</b><p>Создайте приглашение и отправьте ссылку друзьям. Штрихи появятся у всех участников комнаты.</p></div></div>
+    </div>
+  </main>
+  <dialog id="shareDialog"><form method="dialog"><button class="close" aria-label="Закрыть">×</button></form><div class="eyebrow">СОВМЕСТНАЯ СЕССИЯ</div><h2>Пригласить друзей</h2><p id="shareText">Создаём комнату…</p><input id="shareLink" readonly aria-label="Ссылка приглашения" hidden><button id="copy" class="invite" hidden>Скопировать ссылку</button><p class="muted">Оставьте вкладку создателя открытой. После закрытия комнаты ссылка перестанет работать.</p></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

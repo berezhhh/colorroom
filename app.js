@@ -1,0 +1,356 @@
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const base = $('base'), paint = $('paint');
+  const bctx = base.getContext('2d'), ctx = paint.getContext('2d');
+  let state = { image: demoImage, strokes: [] }, ready = false, drawing = null;
+  let color = '#7765e8', tool = 'brush', peer = null, host = false, upstream = null;
+  let connections = new Map(), previews = new Map(), pending = new Map();
+  let frame = 0, lastPreview = 0, toastTimer, roomId = '', imageVersion = 0;
+  let peerLibrary;
+  function loadPeer() {
+    if (typeof Peer !== 'undefined') return Promise.resolve();
+    if (!peerLibrary) peerLibrary = new Promise((resolve,reject) => {
+      const script=document.createElement('script');
+      script.src='https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js';
+      script.onload=()=>typeof Peer!=='undefined'?resolve():reject(new Error('PeerJS unavailable'));
+      script.onerror=()=>reject(new Error('PeerJS unavailable'));
+      document.head.append(script);
+    }).catch(error=>{peerLibrary=null; throw error;});
+    return peerLibrary;
+  }
+  const uid = () => globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
+  function toast(message) {
+    $('toast').textContent = message; $('toast').classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3200);
+  }
+  function status(label, kind = '') {
+    $('status').className = 'status ' + kind;
+    $('status').querySelector('span').textContent = label;
+  }
+  function imageFrom(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image(); img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Не удалось открыть изображение')); img.src = src;
+    });
+  }
+  function strokeOn(context, s) {
+    if (!s || !Array.isArray(s.points) || !s.points.length) return;
+    const w = paint.width, h = paint.height;
+    context.save();
+    context.globalCompositeOperation = s.tool === 'eraser' ? 'destination-out' : 'source-over';
+    context.globalAlpha = s.opacity / 100;
+    context.strokeStyle = context.fillStyle = s.color;
+    context.lineWidth = s.size;
+    context.lineCap = context.lineJoin = 'round';
+    const p = s.points;
+    context.beginPath();
+    if (p.length === 1) {
+      context.arc(p[0][0]*w, p[0][1]*h, context.lineWidth/2, 0, Math.PI*2); context.fill();
+    } else {
+      context.moveTo(p[0][0]*w, p[0][1]*h);
+      for (let i=1;i<p.length;i++) context.lineTo(p[i][0]*w, p[i][1]*h);
+      context.stroke();
+    }
+    context.restore();
+  }
+  function render() {
+    frame = 0; ctx.clearRect(0,0,paint.width,paint.height);
+    state.strokes.forEach(s => strokeOn(ctx,s));
+    pending.forEach(s => strokeOn(ctx,s));
+    previews.forEach(s => strokeOn(ctx,s));
+    if (drawing) strokeOn(ctx,drawing);
+  }
+  function schedule() { if (!frame) frame = requestAnimationFrame(render); }
+  async function displayImage(src) {
+    const version = ++imageVersion, img = await imageFrom(src);
+    if (version !== imageVersion) return;
+    base.width = paint.width = img.naturalWidth;
+    base.height = paint.height = img.naturalHeight;
+    bctx.drawImage(img,0,0);
+    $('dimensions').textContent = base.width + ' × ' + base.height + ' px';
+    ready = true; schedule();
+  }
+  function validStroke(s) {
+    return s && typeof s.id === 'string' && ['brush','eraser'].includes(s.tool) &&
+      /^#[0-9a-f]{6}$/i.test(s.color) && Number.isFinite(s.size) && s.size>=2 && s.size<=100 &&
+      Number.isFinite(s.opacity) && s.opacity>=10 && s.opacity<=100 &&
+      Array.isArray(s.points) && s.points.length>0 && s.points.length<=2000 &&
+      s.points.every(p => Array.isArray(p) && p.length===2 && p.every(n => Number.isFinite(n) && n>=0 && n<=1));
+  }
+  // Split large images and snapshots into small ordered data messages.
+  function send(conn, message) {
+    if (!conn?.open) return;
+    const data = JSON.stringify(message), id = uid(), size = 12000;
+    for (let i=0;i<data.length;i+=size)
+      conn.send(JSON.stringify({id, part: data.slice(i,i+size), end: i+size>=data.length}));
+  }
+  function broadcast(message, except = '') {
+    connections.forEach((c,id) => { if (id !== except) send(c,message); });
+  }
+  function publishPreview() {
+    if (!drawing) return;
+    const msg = {type:'preview', stroke:drawing};
+    if (host) broadcast(msg); else if (upstream) send(upstream,msg);
+  }
+  function commit(s, owner) {
+    if (!validStroke(s) || state.strokes.some(x => x.id===s.id)) return;
+    s = {...s, owner}; state.strokes.push(s); previews.delete(owner);
+    broadcast({type:'commit', stroke:s}); schedule();
+  }
+  function undo(owner) {
+    const index = state.strokes.findLastIndex(s => s.owner===owner);
+    if (index<0) return;
+    const [s] = state.strokes.splice(index,1);
+    broadcast({type:'remove', id:s.id}); schedule();
+  }
+  function validImage(src) {
+    return typeof src==='string' && src.length<16000000 &&
+      /^data:image\/(webp|png|jpeg|svg\+xml)[;,]/i.test(src);
+  }
+  async function replaceImage(src) {
+    if (!validImage(src)) return;
+    await displayImage(src);
+    state = {image:src, strokes:[]}; previews.clear(); pending.clear(); drawing=null; schedule();
+    broadcast({type:'snapshot', state}); toast('Холст обновлён');
+  }
+  async function receive(msg, sender) {
+    if (!msg || typeof msg.type!=='string') return;
+    if (host) {
+      if (msg.type==='stroke') commit(msg.stroke,sender);
+      if (msg.type==='preview' && validStroke(msg.stroke)) {
+        previews.set(sender,msg.stroke); broadcast({type:'preview', owner:sender, stroke:msg.stroke},sender); schedule();
+      }
+      if (msg.type==='cancel') {previews.delete(sender); broadcast({type:'cancel',owner:sender},sender); schedule();}
+      if (msg.type==='undo') undo(sender);
+      if (msg.type==='image' && validImage(msg.image)) await replaceImage(msg.image);
+      return;
+    }
+    if (msg.type==='snapshot' && validImage(msg.state?.image) && Array.isArray(msg.state.strokes)) {
+      await displayImage(msg.state.image);
+      state = {image:msg.state.image, strokes:msg.state.strokes.filter(validStroke)};
+      pending.clear(); previews.clear(); drawing=null; schedule(); status('В комнате','online');
+    }
+    if (msg.type==='commit' && validStroke(msg.stroke)) {
+      pending.delete(msg.stroke.id);
+      if (!state.strokes.some(s=>s.id===msg.stroke.id)) state.strokes.push(msg.stroke);
+      previews.delete(msg.stroke.owner); schedule();
+    }
+    if (msg.type==='preview' && validStroke(msg.stroke)) {
+      previews.set(msg.owner || 'host',msg.stroke); schedule();
+    }
+    if (msg.type==='cancel') {previews.delete(msg.owner); schedule();}
+    if (msg.type==='remove') {state.strokes=state.strokes.filter(s=>s.id!==msg.id); schedule();}
+  }
+  function wire(conn, sender) {
+    const chunks = new Map(); let queue = Promise.resolve();
+    conn.on('data', raw => {
+      try {
+        if (typeof raw!=='string' || raw.length>25000) return;
+        const packet = JSON.parse(raw);
+        if (typeof packet.id!=='string' || typeof packet.part!=='string') return;
+        if (!chunks.has(packet.id)) {
+          if (chunks.size>=8) chunks.clear();
+          chunks.set(packet.id, {parts:[], length:0, time:Date.now()});
+        }
+        const item = chunks.get(packet.id);
+        item.parts.push(packet.part); item.length+=packet.part.length;
+        if (item.length>18000000 || Date.now()-item.time>120000) {chunks.delete(packet.id); return;}
+        if (packet.end) {
+          chunks.delete(packet.id);
+          const msg = JSON.parse(item.parts.join(''));
+          queue = queue.then(()=>receive(msg,sender)).catch(()=>toast('Не удалось обработать сообщение'));
+        }
+      } catch (_) { /* Ignore incomplete messages. */ }
+    });
+  }
+  function updateCount() {
+    if (host) status('В комнате: '+(connections.size+1),'online');
+  }
+  function shareReady() {
+    const url = new URL(location.href); url.hash = 'room='+encodeURIComponent(roomId);
+    $('shareLink').value = url.href; $('shareLink').hidden=false; $('copy').hidden=false;
+    $('shareText').textContent='Отправьте эту ссылку участникам. Они смогут рисовать на текущем холсте.';
+  }
+  async function createHost() {
+    if (peer && host) {if (roomId) shareReady(); return;}
+    try {await loadPeer();} catch (_) {
+      $('shareText').textContent='Не удалось загрузить соединение. Проверьте интернет и попробуйте снова.'; return;
+    }
+    if (peer) return;
+    state.strokes=state.strokes.map(s=>s.owner==='local'?{...s,owner:'host'}:s);
+    host=true; roomId='colorroom-'+uid(); status('Создаём комнату');
+    peer = new Peer(roomId);
+    peer.on('open', id => {roomId=id; updateCount(); shareReady();});
+    peer.on('connection', conn => {
+      conn.on('open', () => {
+        connections.set(conn.peer,conn); wire(conn,conn.peer);
+        send(conn,{type:'snapshot',state}); updateCount(); toast('Участник подключился');
+      });
+      conn.on('close', () => {
+        connections.delete(conn.peer); previews.delete(conn.peer);
+        broadcast({type:'cancel',owner:conn.peer}); updateCount(); schedule();
+      });
+      conn.on('error', () => {connections.delete(conn.peer); updateCount();});
+    });
+    peer.on('error', () => {
+      status('Ошибка соединения','error');
+      $('shareText').textContent='Не удалось подключиться к сервису комнат. Попробуйте позже.';
+      peer?.destroy(); peer=null; host=false; roomId='';
+    });
+  }
+  async function join(id) {
+    status('Подключение…'); ready=false;
+    try {await loadPeer();} catch (_) {toast('Сервис комнат недоступен'); status('Нет соединения','error'); return;}
+    peer = new Peer();
+    peer.on('open', () => {
+      upstream=peer.connect(id,{reliable:true});
+      wire(upstream,id);
+      upstream.on('open',()=>status('Загрузка холста…'));
+      upstream.on('close',()=>{status('Связь потеряна','error'); ready=false; toast('Создатель отключился. Обновите страницу для повторного входа.');});
+      upstream.on('error',()=>{status('Ошибка соединения','error'); ready=false;});
+    });
+    peer.on('error',()=>{status('Комната недоступна','error'); ready=false; toast('Комната недоступна. Проверьте ссылку и присутствие создателя.');});
+  }
+  $('invite').onclick = () => {
+    if (roomId && !host) {toast('Приглашение может создать владелец комнаты'); return;}
+    $('shareDialog').showModal();
+    if (host && roomId && peer?.open) shareReady(); else if (!peer) createHost();
+  };
+  $('copy').onclick = async () => {
+    try {await navigator.clipboard.writeText($('shareLink').value); toast('Ссылка скопирована');}
+    catch (_) {$('shareLink').select(); toast('Скопируйте выделенную ссылку');}
+  };
+  function point(e) {
+    const r=paint.getBoundingClientRect();
+    return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))];
+  }
+  paint.addEventListener('pointerdown', e => {
+    if (!ready || drawing || (e.pointerType==='mouse' && e.button!==0)) return;
+    e.preventDefault(); paint.setPointerCapture(e.pointerId);
+    drawing={id:uid(),tool,color,size:+$('size').value,opacity:+$('opacity').value,points:[point(e)]};
+    drawing.pointer=e.pointerId; lastPreview=0; schedule();
+  });
+  paint.addEventListener('pointermove', e => {
+    if (!drawing || drawing.pointer!==e.pointerId) return;
+    const p=point(e), prev=drawing.points.at(-1);
+    if (Math.hypot((p[0]-prev[0])*paint.width,(p[1]-prev[1])*paint.height)<1) return;
+    if (drawing.points.length>=2000) return;
+    drawing.points.push(p); schedule();
+    if (Date.now()-lastPreview>100) {publishPreview(); lastPreview=Date.now();}
+  });
+  function finish(e, cancel=false) {
+    if (!drawing || drawing.pointer!==e.pointerId) return;
+    const s=drawing; delete s.pointer; drawing=null;
+    if (cancel) {
+      if (host) broadcast({type:'cancel',owner:'host'}); else send(upstream,{type:'cancel'});
+    } else if (host) commit(s,'host');
+    else if (upstream?.open) {pending.set(s.id,s); send(upstream,{type:'stroke',stroke:s});}
+    else if (!roomId && !upstream) {state.strokes.push({...s,owner:'local'});}
+    schedule();
+  }
+  paint.addEventListener('pointerup',e=>finish(e));
+  paint.addEventListener('pointercancel',e=>finish(e,true));
+  paint.addEventListener('lostpointercapture',e=>finish(e,true));
+  function doUndo() {
+    if (host) undo('host');
+    else if (upstream?.open) send(upstream,{type:'undo'});
+    else if (!roomId && !upstream) {state.strokes.pop(); schedule();}
+  }
+  $('undo').onclick=doUndo;
+  document.addEventListener('keydown',e=>{
+    if ((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='z' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) {e.preventDefault(); doUndo();}
+  });
+  $('file').onchange = async e => {
+    const f=e.target.files[0]; e.target.value=''; if (!f) return;
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(f.type)) {toast('Выберите PNG, JPG, WEBP или GIF'); return;}
+    if (f.size>30000000) {toast('Размер файла должен быть до 30 МБ'); return;}
+    try {
+      const url=URL.createObjectURL(f); let img;
+      try {img=await imageFrom(url);} finally {URL.revokeObjectURL(url);}
+      const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight));
+      const c=document.createElement('canvas'); c.width=Math.max(1,Math.round(img.naturalWidth*scale));
+      c.height=Math.max(1,Math.round(img.naturalHeight*scale));
+      c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+      const src=c.toDataURL('image/webp',.9);
+      if (host) await replaceImage(src);
+      else if (upstream?.open) {send(upstream,{type:'image',image:src}); toast('Изображение отправлено');}
+      else if (!upstream && !roomId) await replaceImage(src);
+      else toast('Нет соединения с комнатой');
+    } catch (_) {toast('Не удалось открыть изображение');}
+  };
+  $('save').onclick = () => {
+    if (!ready) return;
+    const c=document.createElement('canvas'); c.width=base.width; c.height=base.height;
+    const x=c.getContext('2d'); x.drawImage(base,0,0); x.drawImage(paint,0,0);
+    const a=document.createElement('a'); a.download='colorroom.png'; a.href=c.toDataURL('image/png'); a.click();
+  };
+  function setTool(t) {
+    tool=t; ['brush','eraser'].forEach(id=>{
+      $(id).classList.toggle('active',id===t); $(id).setAttribute('aria-pressed',String(id===t));
+    });
+    paint.style.cursor=t==='eraser'?'cell':'crosshair';
+  }
+  $('brush').onclick=()=>setTool('brush'); $('eraser').onclick=()=>setTool('eraser');
+  $('size').oninput=()=>$('sizeValue').textContent=$('size').value+' px';
+  $('opacity').oninput=()=>$('opacityValue').textContent=$('opacity').value+'%';
+  const wheel=$('wheel'), wc=wheel.getContext('2d'), radius=108, mid=112;
+  function hsvRgb(h,s,v) {
+    const c=v*s, x=c*(1-Math.abs((h/60)%2-1)), m=v-c;
+    const a=h<60?[c,x,0]:h<120?[x,c,0]:h<180?[0,c,x]:h<240?[0,x,c]:h<300?[x,0,c]:[c,0,x];
+    return a.map(n=>Math.round((n+m)*255));
+  }
+  function rgbHsv(hex) {
+    const [r,g,b]=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);
+    const max=Math.max(r,g,b), min=Math.min(r,g,b), d=max-min;
+    let h=0;
+    if (d) h=max===r?((g-b)/d)%6:max===g?(b-r)/d+2:(r-g)/d+4;
+    return [(h*60+360)%360,max?d/max:0,max];
+  }
+  const toHex=rgb=>'#'+rgb.map(n=>n.toString(16).padStart(2,'0')).join('');
+  const pixels=wc.createImageData(224,224);
+  for (let y=0;y<224;y++) for (let x=0;x<224;x++) {
+    const dx=x-mid, dy=y-mid, d=Math.hypot(dx,dy), i=(y*224+x)*4;
+    if (d<=radius) {
+      const h=(Math.atan2(dy,dx)*180/Math.PI+360)%360;
+      const rgb=hsvRgb(h,d/radius,1);
+      pixels.data.set([...rgb,255],i);
+    }
+  }
+  wc.putImageData(pixels,0,0);
+  const popular=['#ff4545','#ff8a24','#ffd338','#55bc62','#21bcb4','#3987ef','#7765e8','#e254a0','#ffffff','#b8bdcc','#73778a','#242437','#9c623f','#eab087','#9c64d8','#82c8ff'];
+  function makeSwatch(hex, target) {
+    const b=document.createElement('button'); b.className='swatch'; b.style.background=hex;
+    b.title=hex.toUpperCase(); b.setAttribute('aria-label','Цвет '+hex);
+    b.onclick=()=>setColor(hex); target.append(b);
+  }
+  popular.forEach(hex=>makeSwatch(hex,$('swatches')));
+  function setColor(hex) {
+    if (!/^#[0-9a-f]{6}$/i.test(hex)) return;
+    color=hex.toLowerCase(); $('nativeColor').value=color; $('hex').value=color.toUpperCase();
+    const [h,s,v]=rgbHsv(color), angle=h*Math.PI/180;
+    $('wheelCursor').style.left=((mid+Math.cos(angle)*s*radius)/224*100)+'%';
+    $('wheelCursor').style.top=((mid+Math.sin(angle)*s*radius)/224*100)+'%';
+    $('shades').replaceChildren();
+    [.25,.4,.55,.7,.85,1].forEach(br=>makeSwatch(toHex(hsvRgb(h,s,br)),$('shades')));
+    [0.2,0.5].forEach(m=>makeSwatch(toHex(hsvRgb(h,s*(1-m),Math.max(v,.85))),$('shades')));
+    document.querySelectorAll('.swatch').forEach(b=>b.classList.toggle('selected',b.title.toLowerCase()===color));
+  }
+  function wheelPick(e) {
+    const r=wheel.getBoundingClientRect(), dx=(e.clientX-r.left)/r.width*224-mid, dy=(e.clientY-r.top)/r.height*224-mid;
+    const h=(Math.atan2(dy,dx)*180/Math.PI+360)%360, s=Math.min(1,Math.hypot(dx,dy)/radius);
+    setColor(toHex(hsvRgb(h,s,1)));
+  }
+  let wheelPointer=null;
+  wheel.addEventListener('pointerdown',e=>{wheelPointer=e.pointerId; wheel.setPointerCapture(e.pointerId); wheelPick(e);});
+  wheel.addEventListener('pointermove',e=>{if (wheelPointer===e.pointerId) wheelPick(e);});
+  ['pointerup','pointercancel','lostpointercapture'].forEach(name=>wheel.addEventListener(name,()=>wheelPointer=null));
+  $('nativeColor').oninput=e=>setColor(e.target.value);
+  $('hex').onchange=e=>{let v=e.target.value.trim(); if (!v.startsWith('#')) v='#'+v; setColor(/^#[0-9a-f]{6}$/i.test(v)?v:color);};
+  setColor(color);
+  const match=location.hash.match(/^#room=([a-zA-Z0-9-]{8,100})$/);
+  if (match) roomId=match[1];
+  displayImage(demoImage).then(()=>{
+    if (roomId) {ready=false; join(roomId);}
+  }).catch(()=>toast('Не удалось открыть холст'));
+})();
