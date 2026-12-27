@@ -8,10 +8,46 @@
   let connections = new Map(), previews = new Map(), pending = new Map();
   const channels = new WeakMap();
   let syncTimer;
+  let reconnectTimer, connectTimer, heartbeatTimer, retryDelay=1000, lastReply=0, closing=false;
+  let relay=null;
+  try {relay=JSON.parse(sessionStorage.getItem('colorroom-relay') || 'null');} catch (_) {}
+  function peerOptions() {
+    if (!relay?.url || !relay.user || !relay.password) return undefined;
+    return {config:{iceServers:[
+      {urls:'stun:stun.l.google.com:19302'},
+      {urls:relay.url,username:relay.user,credential:relay.password}
+    ]}};
+  }
+  function openRelaySettings() {
+    $('relayUrl').value=relay?.url || '';
+    $('relayUser').value=relay?.user || '';
+    $('relayPassword').value=relay?.password || '';
+    $('relayDialog').showModal();
+  }
+  $('openRelay').onclick=openRelaySettings;
+  $('openRelayFromNotice').onclick=openRelaySettings;
+  $('relayForm').onsubmit=e=>{
+    e.preventDefault();
+    const url=$('relayUrl').value.trim(), user=$('relayUser').value.trim(), password=$('relayPassword').value;
+    if ((url || user || password) && (!/^turns?:[^\s]+$/i.test(url) || !user || !password)) {
+      toast('Укажите адрес TURN, имя пользователя и пароль'); return;
+    }
+    relay=url?{url,user,password}:null;
+    try {if (relay) sessionStorage.setItem('colorroom-relay',JSON.stringify(relay));
+      else sessionStorage.removeItem('colorroom-relay');} catch (_) {}
+    $('relayDialog').close();
+    if (roomId) {
+      const oldPeer=peer, oldUpstream=upstream; peer=null; upstream=null;
+      clearTimeout(connectTimer); clearTimeout(heartbeatTimer); clearTimeout(syncTimer);
+      oldUpstream?.close(); oldPeer?.destroy(); connections.clear(); previews.clear(); pending.clear();
+      scheduleReconnect(true);
+    } else toast('Настройки связи сохранены');
+  };
   function notice(message='', retry=false) {
     $('syncNotice').hidden=!message;
     $('syncMessage').textContent=message;
     $('resync').hidden=!retry;
+    $('openRelayFromNotice').hidden=!retry;
   }
   function channel(conn) {
     if (!channels.has(conn)) channels.set(conn,{queue:Promise.resolve(),acks:new Map()});
@@ -29,7 +65,7 @@
     clearTimeout(syncTimer); syncTimer=setTimeout(syncFailed,timeout);
   }
   $('resync').onclick=()=>{
-    if (!upstream?.open) {notice('Связь потеряна. Обновите страницу для повторного входа.',true); return;}
+    if (!upstream?.open) {scheduleReconnect(true); return;}
     waitForSnapshot(); send(upstream,{type:'sync'});
   };
   let frame = 0, lastPreview = 0, toastTimer, roomId = '', imageVersion = 0;
@@ -252,6 +288,12 @@
       try {
         if (typeof raw!=='string' || raw.length>25000) return;
         const packet = JSON.parse(raw);
+        if (conn===upstream) lastReply=Date.now();
+        if (packet.ping) {
+          if (conn.open) conn.send(JSON.stringify({pong:true}));
+          return;
+        }
+        if (packet.pong) return;
         if (packet.transferError) {syncFailed(); return;}
         if (typeof packet.ack==='string') {
           channel(conn).acks.get(packet.ack)?.(); return;
@@ -290,6 +332,118 @@
     $('shareLink').value = url.href; $('shareLink').hidden=false; $('copy').hidden=false;
     $('shareText').textContent='Отправьте эту ссылку участникам. Они смогут рисовать на текущем холсте.';
   }
+  function scheduleReconnect(immediate=false) {
+    if (closing || !roomId) return;
+    clearTimeout(reconnectTimer);
+    if (!host) {
+      ready=false; status('Переподключение…','error');
+      notice('Связь прервалась. Пытаемся подключиться к комнате…',true);
+    } else status('Восстанавливаем связь…','error');
+    const delay=immediate?0:retryDelay;
+    if (!immediate) retryDelay=Math.min(retryDelay*2,15000);
+    reconnectTimer=setTimeout(ensureConnection,delay);
+  }
+  function ensureConnection() {
+    if (closing || !roomId) return;
+    if (navigator.onLine===false) {
+      if (!host) notice('Нет интернета. Подключитесь к сети — мы попробуем снова.',true);
+      scheduleReconnect(); return;
+    }
+    if (typeof Peer==='undefined') {
+      loadPeer().then(()=>scheduleReconnect(true)).catch(()=>scheduleReconnect()); return;
+    }
+    if (!peer || peer.destroyed) {startPeer(); return;}
+    if (peer.disconnected) {
+      try {peer.reconnect();} catch (_) {peer.destroy(); peer=null;}
+      scheduleReconnect(); return;
+    }
+    if (peer.open) {
+      if (host) {retryDelay=1000; updateCount();}
+      else if (!upstream?.open) dialHost();
+    } else scheduleReconnect();
+  }
+  function heartbeat() {
+    clearTimeout(heartbeatTimer);
+    if (host || !roomId || closing) return;
+    heartbeatTimer=setTimeout(()=>{
+      if (upstream?.open) {
+        if (Date.now()-lastReply>30000 && document.visibilityState!=='hidden') {
+          const old=upstream; upstream=null; old.close(); scheduleReconnect(true); return;
+        }
+        try {upstream.send(JSON.stringify({ping:true}));} catch (_) {}
+      }
+      heartbeat();
+    },8000);
+  }
+  function dialHost() {
+    if (host || !peer?.open || upstream) return;
+    status('Подключение…');
+    let conn;
+    try {conn=peer.connect(roomId,{reliable:true});}
+    catch (_) {scheduleReconnect(); return;}
+    upstream=conn; wire(conn,roomId);
+    clearTimeout(connectTimer);
+    connectTimer=setTimeout(()=>{
+      if (upstream===conn && !conn.open) {
+        upstream=null; conn.close(); scheduleReconnect();
+      }
+    },18000);
+    conn.on('open',()=>{
+      if (upstream!==conn) {conn.close(); return;}
+      clearTimeout(connectTimer); clearTimeout(reconnectTimer);
+      retryDelay=1000; lastReply=Date.now();
+      waitForSnapshot('Подключено. Получаем общий холст…',90000);
+      heartbeat();
+    });
+    const lost=()=>{
+      if (upstream!==conn) return;
+      upstream=null; clearTimeout(connectTimer); clearTimeout(heartbeatTimer);
+      clearTimeout(syncTimer); pending.clear(); previews.clear(); drawing=null; schedule();
+      scheduleReconnect();
+    };
+    conn.on('close',lost);
+    conn.on('error',()=>{lost(); conn.close();});
+  }
+  function startPeer() {
+    if (closing || !roomId) return;
+    const options=peerOptions();
+    const p=host?(options?new Peer(roomId,options):new Peer(roomId)):(options?new Peer(options):new Peer());
+    peer=p;
+    p.on('open',id=>{
+      if (peer!==p) return;
+      clearTimeout(reconnectTimer);
+      if (host) {retryDelay=1000; roomId=id; notice(); updateCount(); shareReady();}
+      else if (!upstream) dialHost();
+    });
+    p.on('disconnected',()=>{
+      if (peer===p) scheduleReconnect();
+    });
+    p.on('connection',conn=>{
+      if (!host) {conn.close(); return;}
+      conn.on('open',()=>{
+        const old=connections.get(conn.peer);
+        connections.set(conn.peer,conn);
+        if (old && old!==conn) old.close();
+        wire(conn,conn.peer);
+        send(conn,{type:'snapshot',state}); updateCount(); toast('Участник подключился');
+      });
+      const lost=()=>{
+        if (connections.get(conn.peer)!==conn) return;
+        connections.delete(conn.peer); previews.delete(conn.peer);
+        broadcast({type:'cancel',owner:conn.peer}); updateCount(); schedule();
+      };
+      conn.on('close',lost); conn.on('error',lost);
+    });
+    p.on('error',error=>{
+      if (peer!==p) return;
+      if (!host && error?.type==='peer-unavailable' && upstream) {
+        const old=upstream; upstream=null; old.close();
+      }
+      if (p.destroyed) peer=null;
+      if (host && !p.destroyed && p.open) return;
+      scheduleReconnect();
+    });
+  }
   async function createHost() {
     if (peer && host) {if (roomId) shareReady(); return;}
     try {await loadPeer();} catch (_) {
@@ -298,37 +452,29 @@
     if (peer) return;
     state.strokes=state.strokes.map(s=>s.owner==='local'?{...s,owner:'host'}:s);
     host=true; roomId='colorroom-'+uid(); status('Создаём комнату');
-    peer = new Peer(roomId);
-    peer.on('open', id => {roomId=id; updateCount(); shareReady();});
-    peer.on('connection', conn => {
-      conn.on('open', () => {
-        connections.set(conn.peer,conn); wire(conn,conn.peer);
-        send(conn,{type:'snapshot',state}); updateCount(); toast('Участник подключился');
-      });
-      conn.on('close', () => {
-        connections.delete(conn.peer); previews.delete(conn.peer);
-        broadcast({type:'cancel',owner:conn.peer}); updateCount(); schedule();
-      });
-      conn.on('error', () => {connections.delete(conn.peer); updateCount();});
-    });
-    peer.on('error', () => {
-      status('Ошибка соединения','error');
-      $('shareText').textContent='Не удалось подключиться к сервису комнат. Попробуйте позже.';
-      peer?.destroy(); peer=null; host=false; roomId='';
-    });
+    startPeer();
   }
   async function join(id) {
     status('Подключение…'); ready=false;
-    try {await loadPeer();} catch (_) {toast('Сервис комнат недоступен'); status('Нет соединения','error'); return;}
-    peer = new Peer();
-    peer.on('open', () => {
-      upstream=peer.connect(id,{reliable:true});
-      wire(upstream,id);
-      upstream.on('open',()=>status('Загрузка холста…'));
-      upstream.on('close',()=>{status('Связь потеряна','error'); ready=false; toast('Создатель отключился. Обновите страницу для повторного входа.');});
-      upstream.on('error',()=>{status('Ошибка соединения','error'); ready=false;});
-    });
-    peer.on('error',()=>{status('Комната недоступна','error'); ready=false; toast('Комната недоступна. Проверьте ссылку и присутствие создателя.');});
+    notice('Подключаемся к комнате…');
+    try {await loadPeer();} catch (_) {notice('Сервис комнат недоступен. Проверьте интернет и обновите страницу.',true); status('Нет соединения','error'); return;}
+    roomId=id; startPeer();
+  }
+  function wakeConnection() {
+    if (!roomId || closing || navigator.onLine===false) return;
+    if (!host && upstream?.open && Date.now()-lastReply>25000) {
+      const old=upstream; upstream=null; old.close();
+    }
+    if ((!host && !upstream) || !peer?.open) scheduleReconnect(true);
+    else if (!host && upstream?.open) {
+      try {upstream.send(JSON.stringify({ping:true}));} catch (_) {}
+    }
+  }
+  if (typeof window!=='undefined') {
+    window.addEventListener('online',wakeConnection);
+    window.addEventListener('pageshow',wakeConnection);
+    document.addEventListener('visibilitychange',()=>{if (document.visibilityState==='visible') wakeConnection();});
+    window.addEventListener('pagehide',()=>{ /* Keep the room when returning from the background. */ });
   }
   $('invite').onclick = () => {
     if (roomId && !host) {toast('Приглашение может создать владелец комнаты'); return;}
