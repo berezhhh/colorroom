@@ -6,6 +6,32 @@
   let state = { image: demoImage, strokes: [] }, ready = false, drawing = null;
   let color = '#7765e8', tool = 'brush', peer = null, host = false, upstream = null;
   let connections = new Map(), previews = new Map(), pending = new Map();
+  const channels = new WeakMap();
+  let syncTimer;
+  function notice(message='', retry=false) {
+    $('syncNotice').hidden=!message;
+    $('syncMessage').textContent=message;
+    $('resync').hidden=!retry;
+  }
+  function channel(conn) {
+    if (!channels.has(conn)) channels.set(conn,{queue:Promise.resolve(),acks:new Map()});
+    return channels.get(conn);
+  }
+  function syncFailed() {
+    clearTimeout(syncTimer);
+    if (host) {toast('Не удалось передать холст участнику'); return;}
+    ready=false; status('Нужна синхронизация','error');
+    notice('Не удалось получить или передать фото. Повторите синхронизацию.',true);
+  }
+  function waitForSnapshot(message='Передаём общий холст…', timeout=30000) {
+    ready=false; drawing=null;
+    status('Синхронизация…'); notice(message);
+    clearTimeout(syncTimer); syncTimer=setTimeout(syncFailed,timeout);
+  }
+  $('resync').onclick=()=>{
+    if (!upstream?.open) {notice('Связь потеряна. Обновите страницу для повторного входа.',true); return;}
+    waitForSnapshot(); send(upstream,{type:'sync'});
+  };
   let frame = 0, lastPreview = 0, toastTimer, roomId = '', imageVersion = 0;
   let zoom = 100, panMode = false, panDrag = null;
   const stage = $('stage'), art = $('art');
@@ -117,12 +143,46 @@
       Array.isArray(s.points) && s.points.length>0 && s.points.length<=2000 &&
       s.points.every(p => Array.isArray(p) && p.length===2 && p.every(n => Number.isFinite(n) && n>=0 && n<=1));
   }
-  // Split large images and snapshots into small ordered data messages.
+  // Pace large transfers and acknowledge each part, including on mobile links.
+  function sendPart(conn, packet) {
+    const c=channel(conn), key=packet.id+':'+packet.index;
+    return new Promise((resolve,reject)=>{
+      let attempts=0, timer;
+      const finish=()=>{clearTimeout(timer); c.acks.delete(key); resolve();};
+      const transmit=()=>{
+        if (!conn.open || attempts++>=4) {
+          c.acks.delete(key); reject(new Error('Transfer interrupted')); return;
+        }
+        try {conn.send(JSON.stringify(packet));}
+        catch (_) {c.acks.delete(key); reject(new Error('Transfer interrupted')); return;}
+        timer=setTimeout(transmit,5000);
+      };
+      c.acks.set(key,finish); transmit();
+    });
+  }
   function send(conn, message) {
     if (!conn?.open) return;
-    const data = JSON.stringify(message), id = uid(), size = 12000;
-    for (let i=0;i<data.length;i+=size)
-      conn.send(JSON.stringify({id, part: data.slice(i,i+size), end: i+size>=data.length}));
+    const c=channel(conn);
+    c.queue=c.queue.then(async()=>{
+      if (!conn.open) throw new Error('Connection closed');
+      const data=JSON.stringify(message), id=uid(), size=12000;
+      const count=Math.ceil(data.length/size), confirm=count>2;
+      for (let start=0;start<count;start+=6) {
+        const batch=[];
+        for (let index=start;index<Math.min(count,start+6);index++) {
+          const packet={id,index,part:data.slice(index*size,(index+1)*size),
+            end:index===count-1,confirm,kind:message.type};
+          if (confirm) batch.push(sendPart(conn,packet));
+          else conn.send(JSON.stringify(packet));
+        }
+        if (batch.length) await Promise.all(batch);
+      }
+    }).catch(()=>{
+      if (conn.open) {
+        try {conn.send(JSON.stringify({transferError:true}));} catch (_) {}
+      }
+      syncFailed();
+    });
   }
   function broadcast(message, except = '') {
     connections.forEach((c,id) => { if (id !== except) send(c,message); });
@@ -148,10 +208,12 @@
       /^data:image\/(webp|png|jpeg|svg\+xml)[;,]/i.test(src);
   }
   async function replaceImage(src) {
-    if (!validImage(src)) return;
-    await displayImage(src);
+    if (!validImage(src)) {toast('Фото слишком большое или не поддерживается'); return;}
+    ready=false; notice('Обновляем холст…');
+    try {await displayImage(src);}
+    catch (error) {ready=true; notice(); throw error;}
     state = {image:src, strokes:[]}; previews.clear(); pending.clear(); drawing=null; schedule();
-    broadcast({type:'snapshot', state}); toast('Холст обновлён');
+    notice(); broadcast({type:'snapshot', state}); toast('Холст обновлён');
   }
   async function receive(msg, sender) {
     if (!msg || typeof msg.type!=='string') return;
@@ -162,13 +224,16 @@
       }
       if (msg.type==='cancel') {previews.delete(sender); broadcast({type:'cancel',owner:sender},sender); schedule();}
       if (msg.type==='undo') undo(sender);
+      if (msg.type==='sync') send(connections.get(sender),{type:'snapshot',state});
       if (msg.type==='image' && validImage(msg.image)) await replaceImage(msg.image);
       return;
     }
     if (msg.type==='snapshot' && validImage(msg.state?.image) && Array.isArray(msg.state.strokes)) {
+      ready=false;
       await displayImage(msg.state.image);
       state = {image:msg.state.image, strokes:msg.state.strokes.filter(validStroke)};
-      pending.clear(); previews.clear(); drawing=null; schedule(); status('В комнате','online');
+      pending.clear(); previews.clear(); drawing=null; ready=true;
+      clearTimeout(syncTimer); notice(); schedule(); status('В комнате','online');
     }
     if (msg.type==='commit' && validStroke(msg.stroke)) {
       pending.delete(msg.stroke.id);
@@ -182,23 +247,37 @@
     if (msg.type==='remove') {state.strokes=state.strokes.filter(s=>s.id!==msg.id); schedule();}
   }
   function wire(conn, sender) {
-    const chunks = new Map(); let queue = Promise.resolve();
+    const chunks = new Map(), completed = new Set(); let queue = Promise.resolve();
     conn.on('data', raw => {
       try {
         if (typeof raw!=='string' || raw.length>25000) return;
         const packet = JSON.parse(raw);
+        if (packet.transferError) {syncFailed(); return;}
+        if (typeof packet.ack==='string') {
+          channel(conn).acks.get(packet.ack)?.(); return;
+        }
         if (typeof packet.id!=='string' || typeof packet.part!=='string') return;
+        if (packet.confirm && Number.isInteger(packet.index)) {
+          conn.send(JSON.stringify({ack:packet.id+':'+packet.index}));
+        }
+        if (completed.has(packet.id)) return;
         if (!chunks.has(packet.id)) {
           if (chunks.size>=8) chunks.clear();
-          chunks.set(packet.id, {parts:[], length:0, time:Date.now()});
+          chunks.set(packet.id, {parts:[], length:0, time:Date.now(), total:null});
         }
         const item = chunks.get(packet.id);
-        item.parts.push(packet.part); item.length+=packet.part.length;
+        const index=Number.isInteger(packet.index)?packet.index:item.parts.length;
+        if (index<0 || index>1600) return;
+        if (item.parts[index]===undefined) {item.parts[index]=packet.part; item.length+=packet.part.length;}
+        if (!host && packet.kind==='snapshot' && packet.confirm) waitForSnapshot();
         if (item.length>18000000 || Date.now()-item.time>120000) {chunks.delete(packet.id); return;}
-        if (packet.end) {
+        if (packet.end) item.total=index+1;
+        if (item.total && Array.from({length:item.total},(_,i)=>item.parts[i]).every(p=>p!==undefined)) {
           chunks.delete(packet.id);
+          completed.add(packet.id);
+          if (completed.size>256) completed.delete(completed.values().next().value);
           const msg = JSON.parse(item.parts.join(''));
-          queue = queue.then(()=>receive(msg,sender)).catch(()=>toast('Не удалось обработать сообщение'));
+          queue = queue.then(()=>receive(msg,sender)).catch(()=>syncFailed());
         }
       } catch (_) { /* Ignore incomplete messages. */ }
     });
@@ -367,7 +446,11 @@
       c.getContext('2d').drawImage(img,0,0,c.width,c.height);
       const src=c.toDataURL('image/webp',.9);
       if (host) await replaceImage(src);
-      else if (upstream?.open) {send(upstream,{type:'image',image:src}); toast('Изображение отправлено');}
+      else if (upstream?.open) {
+        if (!validImage(src)) {toast('Фото слишком большое или не поддерживается'); return;}
+        waitForSnapshot('Передаём фото создателю комнаты…',90000);
+        send(upstream,{type:'image',image:src});
+      }
       else if (!upstream && !roomId) await replaceImage(src);
       else toast('Нет соединения с комнатой');
     } catch (_) {toast('Не удалось открыть изображение');}
